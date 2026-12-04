@@ -1,19 +1,19 @@
 mod segment;
 mod metadata;
 mod file;
+mod static_helper;
 use std::path::PathBuf;
 // C:\Users\lamvi\Personal projects and code\Main Projects\blockframe\data
-static CHUNK_SIZE: u64 = 65536;
 
 
 
 fn main() {
     println!("Hello, world!");
-    println!("Hello, world!");
 
-    let path: PathBuf = PathBuf::from(r"C:\Users\lamvi\Personal projects and code\Main Projects\blockframe\image\z5957812055851_415d7fb62bfbed86cd438ecac091ea86.jpg");
+    let path_file: PathBuf = PathBuf::from(r"C:\Users\lamvi\Personal projects and code\Main Projects\blockframe\image\mountain_picture.jpg");
+    let path_dir: PathBuf = PathBuf::from(r"C:\Users\lamvi\Personal projects and code\Main Projects\blockframe\segments");
 
-    let mut manager = file::FileManager::new(path.clone());
-    let result = manager.add_file(path.clone());
+    let mut manager = file::FileManager::new(path_file.clone());
+    let result = manager.add_file(path_file.clone(), path_dir.clone());
     println!("Result: {:?}", result);
 }

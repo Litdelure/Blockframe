@@ -24,9 +24,9 @@ impl FileManager {
         }
     }
 
-    pub fn add_file (&mut self, path: PathBuf) -> io::Result<bool> {
+    pub fn add_file (&mut self, path_file: PathBuf, path_directory:PathBuf) -> io::Result<bool> {
         let new_id = generate_id();
-        let m = Metadata::new(path)?;
+        let m = Metadata::new(path_file, path_directory)?;
         self.data.insert(new_id, m);
         Ok(true)        
     }
