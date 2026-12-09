@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 #[allow(dead_code)]
 pub struct Segment {
-    hash_filename: String,
+    hash_file_name: String,
     offset: u64,
     length: u32,
     stored_path: PathBuf,
@@ -14,9 +14,9 @@ impl Segment {
         &self.length
     }
 
-    pub fn new(hash_filename: String, offset: u64, length: u32, stored_path: PathBuf) -> Self {
+    pub fn new(hash_file_name: String, offset: u64, length: u32, stored_path: PathBuf) -> Self {
         Self {
-            hash_filename,
+            hash_file_name,
             offset, 
             length,
             stored_path

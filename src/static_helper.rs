@@ -24,4 +24,15 @@
 
 
 
-pub static CHUNK_SIZE: u64 = 65536;
+pub static CHUNK_SIZE: u64 = 33554432;
+
+pub fn get_power_of_two (num: u64) -> u64 {
+    get_pw_two_helper(num, 1)
+}
+
+fn get_pw_two_helper (num: u64, curr_power_of_two: u64) -> u64 {
+    if curr_power_of_two >= num {
+        return curr_power_of_two;
+    }
+    return get_pw_two_helper(num, curr_power_of_two * 2)
+}
