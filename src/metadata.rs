@@ -1,32 +1,72 @@
+use std::path::PathBuf;
+use std::io::Error;
+
 #[allow(dead_code)]
 pub struct Metadata {
-    file_name: String,
-    size: u64,
-    segment_start_at: u64,
-    merkle_tree: MerkleTree,
+    pub file_name: String,
+    pub size: u64,
+    pub start_segment: u64,
+    pub merkle_tree: MerkleTree,
+    pub stored_path: PathBuf,
 }
 
+#[allow(dead_code)]
 pub struct MerkleTree {
-    binary_array: Vec<Option<[u8; 32]>>,
-    start_segment: u64,
-    height: u32,
-    segment_num: u64,
+    pub binary_array: Vec<Option<[u8; 32]>>,
+    pub start_segment: u64,
+    pub height: u32,
+    pub segment_num: u64,
 }
 
 
 impl Metadata {
-    pub fn new (file_name: String, size: u64, segment_start_at: u64, merkle_tree: MerkleTree) -> Self {
+    pub fn new (file_name: String, size: u64, start_segment: u64, merkle_tree: MerkleTree, stored_path: PathBuf) -> Self {
         Self {
             file_name,
             size,
-            segment_start_at,
+            start_segment,
             merkle_tree,
+            stored_path,
         }
     }
 
-    pub fn merkle_tree (&self) -> &MerkleTree {
-        &self.merkle_tree
+    pub fn merkle_tree_array(&self) -> &Vec<Option<[u8; 32]>> {
+        &self.merkle_tree.binary_array
     }
+
+    pub fn generate_binary_arr_hashes (&self) -> Result<Vec<u8>, Error> {
+        let mut bi_arr_hashes:Vec<u8> = vec!(0u8; (self.merkle_tree_array().len() * 32) as usize);
+
+        for (index, hash) in self.merkle_tree_array().iter().enumerate() {
+            if hash.is_none() {
+                continue;
+            }
+            for i in 0..32 {
+                bi_arr_hashes[index * 32 + i]  = hash.unwrap()[i];
+            }
+        }
+
+        for i in 0..(self.merkle_tree_array().len()) {
+            let arr = self.merkle_tree_array()[i];
+            for e in 0..32 {
+                if arr.is_none() {
+                    if bi_arr_hashes[i*32 + e] != 0 {
+                        println!("WTFFFFF?\n\n\n\n");
+                        break
+                    }
+                } else {
+                    let compare = arr.unwrap();
+                    if bi_arr_hashes[i*32 + e] != compare[e] {
+                        println!("WTFFFFF?\n\n\n\n");
+                        break
+                    }
+                }
+            }
+        }
+
+        Ok(bi_arr_hashes)
+    }
+
 }
 
 impl MerkleTree {
@@ -37,27 +77,5 @@ impl MerkleTree {
             height,
             segment_num
         }
-    }
-
-    pub fn binary_array_mut(&mut self) -> &mut Vec<Option<[u8; 32]>> {
-        &mut self.binary_array
-    }
-
-    pub fn binary_array (&self) -> &Vec<Option<[u8; 32]>> {
-        &self.binary_array
-    }
-
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
-    pub fn start_segment (&self) -> u64 {
-        self.start_segment
-    }
-
-    pub fn segment_num (&self) -> u64 {
-        self.segment_num
-    }
-
-    
+    }    
 }
