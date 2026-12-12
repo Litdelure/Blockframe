@@ -9,12 +9,15 @@ use hex::encode;
 
 use crate::{metadata::{Metadata, MerkleTree, Segment}, static_helper::{self, CHUNK_SIZE}};
 
+
+
 #[allow(dead_code)]
 pub struct Storage {
     database: Connection,
     // pub data: HashMap<String, Metadata>,
 }
 
+#[allow(dead_code)]
 #[allow(dead_code)]
 impl Storage {
     pub fn new (database: Connection) -> Self {
