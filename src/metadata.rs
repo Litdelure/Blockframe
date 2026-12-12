@@ -1,11 +1,14 @@
 use std::path::PathBuf;
 use std::io::Error;
+use crate::{static_helper::get_power_of_two};
+
+use blake3::{Hasher};
+
 
 #[allow(dead_code)]
 pub struct Metadata {
     pub file_name: String,
     pub size: u64,
-    pub start_segment: u64,
     pub merkle_tree: MerkleTree,
     pub stored_path: PathBuf,
 }
@@ -13,18 +16,17 @@ pub struct Metadata {
 #[allow(dead_code)]
 pub struct MerkleTree {
     pub binary_array: Vec<Option<[u8; 32]>>,
-    pub start_segment: u64,
     pub height: u32,
     pub segment_num: u64,
+    pub segment_start_at: u64,
 }
 
 
 impl Metadata {
-    pub fn new (file_name: String, size: u64, start_segment: u64, merkle_tree: MerkleTree, stored_path: PathBuf) -> Self {
+    pub fn new (file_name: String, size: u64, merkle_tree: MerkleTree, stored_path: PathBuf) -> Self {
         Self {
             file_name,
             size,
-            start_segment,
             merkle_tree,
             stored_path,
         }
@@ -46,23 +48,23 @@ impl Metadata {
             }
         }
 
-        for i in 0..(self.merkle_tree_array().len()) {
-            let arr = self.merkle_tree_array()[i];
-            for e in 0..32 {
-                if arr.is_none() {
-                    if bi_arr_hashes[i*32 + e] != 0 {
-                        println!("WTFFFFF?\n\n\n\n");
-                        break
-                    }
-                } else {
-                    let compare = arr.unwrap();
-                    if bi_arr_hashes[i*32 + e] != compare[e] {
-                        println!("WTFFFFF?\n\n\n\n");
-                        break
-                    }
-                }
-            }
-        }
+        // for i in 0..(self.merkle_tree_array().len()) {
+        //     let arr = self.merkle_tree_array()[i];
+        //     for e in 0..32 {
+        //         if arr.is_none() {
+        //             if bi_arr_hashes[i*32 + e] != 0 {
+        //                 println!("WTFFFFF?\n\n\n\n");
+        //                 break
+        //             }
+        //         } else {
+        //             let compare = arr.unwrap();
+        //             if bi_arr_hashes[i*32 + e] != compare[e] {
+        //                 println!("WTFFFFF?\n\n\n\n");
+        //                 break
+        //             }
+        //         }
+        //     }
+        // }
 
         Ok(bi_arr_hashes)
     }
@@ -70,12 +72,82 @@ impl Metadata {
 }
 
 impl MerkleTree {
-    pub fn new(binary_array: Vec<Option<[u8; 32]>>, start_segment: u64, height: u32, segment_num: u64) -> Self {
+    pub fn new(segment_num: u64) -> Self {
+        let leaf_num: u64 = get_power_of_two(segment_num);
+        let tree_size = leaf_num * 2 - 1;
+
         Self {
-            binary_array, 
-            start_segment,
-            height,
-            segment_num
+            binary_array: vec![None; tree_size as usize], 
+            height: ((tree_size + 1)).ilog2() - 1,
+            segment_num,
+            segment_start_at: tree_size - leaf_num
         }
-    }    
+    }
+    
+    fn generate_merkle_tree_level (&mut self, curr_pos: usize) -> Result<(), Error> {
+        let merkle_array = &self.binary_array;
+        let Some(Some(curr_hash))=  merkle_array.get(curr_pos) else {
+            return Ok(())
+        };
+
+        let mut hasher = Hasher::new();
+        hasher.update(curr_hash);
+
+        if let Some(Some(sibling_hash)) = merkle_array.get(curr_pos + 1) {
+            hasher.update(sibling_hash);
+        } else  {
+            hasher.update(curr_hash);
+        };
+
+        let parent_pos = (curr_pos - 1) / 2;
+
+        if let Some(parent_node) = self.binary_array.get_mut(parent_pos) {
+            *parent_node = Some(*hasher.finalize().as_bytes());
+        };
+
+        self.generate_merkle_tree_level(curr_pos + 2)
+    }
+
+    pub fn generate_merkle_tree (&mut self) -> Result<(), Error> {
+        let mut curr_segment = (self.binary_array.len()-1)/2 as usize;
+        for i in (0..self.height).rev() {
+            self.generate_merkle_tree_level(curr_segment)?;
+            if curr_segment > 0 {
+                curr_segment -= 2usize.pow(i);
+            }  
+        }
+        Ok(())
+    }
+
+    fn merkle_node (merkle_tree: &Vec<u8>, index: usize) -> Result<&[u8;32], Error> {        
+        let Some(node_hash) = merkle_tree.get(index * 32..).and_then(|slice| slice.first_chunk::<32>()) else {
+            return Err(Error::other("Cant retrieve segment hash to generate proof"));
+        };
+        Ok (node_hash)
+    }
+
+    pub fn getnerate_merkle_proof (merkle_tree: &Vec<u8>, pos: usize) -> Result<Vec<[u8; 32]>, Error> {
+        let start_segment = (merkle_tree.len()/32 - 1)/2;
+
+        let proof_size = (((merkle_tree.len()/32) + 1).ilog2() - 1) as usize;
+        let proof: Vec<[u8; 32]> = Vec::with_capacity(proof_size);
+        Self::getnerate_merkle_proof_helper(&merkle_tree, pos + start_segment, proof)
+    }
+
+    fn getnerate_merkle_proof_helper (merkle_tree: &Vec<u8>, pos: usize, mut proof: Vec<[u8; 32]>) -> Result<Vec<[u8; 32]>, Error> {
+        if  proof.len() >= proof.capacity() {
+            return Ok(proof);
+        }
+
+        let curr_hash = Self::merkle_node(merkle_tree, pos)?;
+        if  curr_hash == &[0u8; 32] { return Err(Error::other("Cant retrieve segment hash to generate proof")); }
+
+        let next_pos = (if pos % 2 == 1 {pos + 1} else {pos - 1}) ;
+        let mut next_hash = Self::merkle_node(merkle_tree, next_pos)?;
+
+        if  next_hash == &[0u8; 32] { next_hash = curr_hash; } 
+        proof.push(next_hash.clone());
+
+        Self::getnerate_merkle_proof_helper(merkle_tree, (pos - 1)/2, proof)
+    }
 }
