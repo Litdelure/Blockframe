@@ -11,6 +11,7 @@ pub struct Metadata {
     pub size: u64,
     pub merkle_tree: MerkleTree,
     pub stored_path: PathBuf,
+    pub file_extension: String,
 }
 
 #[allow(dead_code)]
@@ -21,14 +22,33 @@ pub struct MerkleTree {
     pub segment_start_at: u64,
 }
 
+#[allow(dead_code)]
+pub struct Segment {
+    pub hash_file_name: String,
+    pub offset: u64,
+    pub length: u32,
+    pub stored_path: PathBuf,
+}
+
+impl Segment {
+    pub fn new(hash_file_name: String, offset: u64, length: u32, stored_path: PathBuf) -> Self {
+        Self {
+            hash_file_name,
+            offset, 
+            length,
+            stored_path
+        }
+    }
+}
 
 impl Metadata {
-    pub fn new (file_name: String, size: u64, merkle_tree: MerkleTree, stored_path: PathBuf) -> Self {
+    pub fn new (file_name: String, size: u64, merkle_tree: MerkleTree, stored_path: PathBuf, file_extension: String) -> Self {
         Self {
             file_name,
             size,
             merkle_tree,
             stored_path,
+            file_extension,
         }
     }
 
@@ -48,29 +68,12 @@ impl Metadata {
             }
         }
 
-        // for i in 0..(self.merkle_tree_array().len()) {
-        //     let arr = self.merkle_tree_array()[i];
-        //     for e in 0..32 {
-        //         if arr.is_none() {
-        //             if bi_arr_hashes[i*32 + e] != 0 {
-        //                 println!("WTFFFFF?\n\n\n\n");
-        //                 break
-        //             }
-        //         } else {
-        //             let compare = arr.unwrap();
-        //             if bi_arr_hashes[i*32 + e] != compare[e] {
-        //                 println!("WTFFFFF?\n\n\n\n");
-        //                 break
-        //             }
-        //         }
-        //     }
-        // }
-
         Ok(bi_arr_hashes)
     }
 
 }
 
+#[allow(dead_code)]
 impl MerkleTree {
     pub fn new(segment_num: u64) -> Self {
         let leaf_num: u64 = get_power_of_two(segment_num);
@@ -119,7 +122,7 @@ impl MerkleTree {
         Ok(())
     }
 
-    fn merkle_node (merkle_tree: &Vec<u8>, index: usize) -> Result<&[u8;32], Error> {        
+    pub fn merkle_node (merkle_tree: &Vec<u8>, index: usize) -> Result<&[u8;32], Error> {        
         let Some(node_hash) = merkle_tree.get(index * 32..).and_then(|slice| slice.first_chunk::<32>()) else {
             return Err(Error::other("Cant retrieve segment hash to generate proof"));
         };
@@ -142,12 +145,26 @@ impl MerkleTree {
         let curr_hash = Self::merkle_node(merkle_tree, pos)?;
         if  curr_hash == &[0u8; 32] { return Err(Error::other("Cant retrieve segment hash to generate proof")); }
 
-        let next_pos = (if pos % 2 == 1 {pos + 1} else {pos - 1}) ;
+        let next_pos = if pos % 2 == 1 {pos + 1} else {pos - 1};
         let mut next_hash = Self::merkle_node(merkle_tree, next_pos)?;
 
         if  next_hash == &[0u8; 32] { next_hash = curr_hash; } 
         proof.push(next_hash.clone());
 
         Self::getnerate_merkle_proof_helper(merkle_tree, (pos - 1)/2, proof)
+    }
+
+    pub fn print_merkle_tree (merkle_tree: &Vec<u8>) -> Result<(), Error> {
+        let mut count = 0;
+        for i in 0..merkle_tree.len(){
+            if i % 32 == 0 {
+                println!();
+                print!("{}:", count);
+                count += 1
+            }
+            print!("{:02x?}", merkle_tree[i]); 
+        }
+        println!();
+        Ok(())
     }
 }
