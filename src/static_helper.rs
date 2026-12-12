@@ -4,7 +4,9 @@ use std::io;
 use rusqlite;
 use std::fmt;
 
-pub static CHUNK_SIZE: u64 = 33554432;
+// pub static CHUNK_SIZE: u64 = 33554432;
+pub static CHUNK_SIZE: u64 = 12000;
+
 
 // type Result<T> = std::result::Result<T, AppError>;
 pub type Result<T> = std::result::Result<T, AppError>;
@@ -12,7 +14,7 @@ pub type Result<T> = std::result::Result<T, AppError>;
 #[derive(Debug)]
 pub enum AppError {
     Io(io::Error),
-    Db(rusqlite::Error)
+    Db(rusqlite::Error),
 }
 
 impl fmt::Display for AppError {
@@ -44,6 +46,8 @@ impl From<rusqlite::Error> for AppError {
         AppError::Db(err)
     }
 }
+
+
 
 
 pub fn get_power_of_two (num: u64) -> u64 {

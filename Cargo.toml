@@ -5,4 +5,5 @@ edition = "2024"
 
 [dependencies]
 blake3 = "1"
+hex = "0.4.3"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
