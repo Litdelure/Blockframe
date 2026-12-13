@@ -1,11 +1,26 @@
 
 pub static CHUNK_SIZE: u64 = 33554432;
+pub static PARITY_SHARDS: u64 = 2;
+pub static DATA_SHARDS: u64 = 4;
+
+pub fn get_power_of_two (num: u64) -> u64 {
+    get_pw_two_helper(num, 1)
+}
+
+fn get_pw_two_helper (num: u64, curr_power_of_two: u64) -> u64 {
+    if curr_power_of_two >= num {
+        return curr_power_of_two;
+    }
+    return get_pw_two_helper(num, curr_power_of_two * 2)
+}
 
 pub mod app_error {
     use std::error::Error;
     use std::io;
     use rusqlite;
     use std::fmt;
+    use hex;
+    use reed_solomon_simd;
 
     pub type Result<T> = std::result::Result<T, AppError>;
 
@@ -13,6 +28,8 @@ pub mod app_error {
     pub enum AppError {
         Io(io::Error),
         Db(rusqlite::Error),
+        Hx(hex::FromHexError),
+        Rs(reed_solomon_simd::Error)
     }
 
     impl fmt::Display for AppError {
@@ -20,6 +37,8 @@ pub mod app_error {
             match self {
                 AppError::Io(err) => write!(f, "I/O failure: {}", err),
                 AppError::Db(err) => write!(f, "Database failure: {}", err),
+                AppError::Hx(err) => write!(f, "Hex transition failure: {}", err),
+                AppError::Rs(err) => write!(f, "Reed solomon failure: {}", err),
             }
         }
     }
@@ -29,6 +48,8 @@ pub mod app_error {
             match self {
                 AppError::Io(err) => Some(err),
                 AppError::Db(err) => Some(err),
+                AppError::Hx(err) => Some(err),
+                AppError::Rs(err) => Some(err),
             }
         }
     }
@@ -43,19 +64,19 @@ pub mod app_error {
         fn from(err: rusqlite::Error) -> Self {
             AppError::Db(err)
         }
-}
-
-}
-
-pub fn get_power_of_two (num: u64) -> u64 {
-    get_pw_two_helper(num, 1)
-}
-
-fn get_pw_two_helper (num: u64, curr_power_of_two: u64) -> u64 {
-    if curr_power_of_two >= num {
-        return curr_power_of_two;
     }
-    return get_pw_two_helper(num, curr_power_of_two * 2)
+
+    impl From<hex::FromHexError> for AppError {
+        fn from(err: hex::FromHexError) -> Self {
+            AppError::Hx(err)
+        }
+    }
+
+    impl From<reed_solomon_simd::Error> for AppError {
+        fn from(err: reed_solomon_simd::Error) -> Self {
+            AppError::Rs(err)
+        }
+    }
 }
 
 pub mod file_chunker {
@@ -66,18 +87,40 @@ pub mod file_chunker {
     use blake3::{Hasher};
     use hex::encode;
 
-    use crate::{metadata::{Metadata, MerkleTree, Segment}, static_helper::CHUNK_SIZE};
+    use crate::static_helper::app_error;
+use crate::{metadata::{Metadata, MerkleTree, Segment}, static_helper::CHUNK_SIZE};
+
+    pub fn hash_and_write_file (bytes: &[u8], des_dir: &PathBuf) -> Result<[u8; 32], Error> {
+
+        // Hash the segment to return checksum/segment_name
+        let mut segment_hasher = Hasher::new();
+        let resulting_hash = segment_hasher.update(bytes).finalize();
+        let hash_segment_name =  resulting_hash.to_hex().to_string();
+
+        // Get the destination of the binary segment
+        let mut des_file_path = des_dir.clone();
+        des_file_path.push(&hash_segment_name);
+        des_file_path.set_extension("bin");
+
+        // Create the segment
+        if !des_file_path.is_file() {
+            let mut file: File = File::create(&des_file_path)?;
+            file.write_all(bytes)?;            
+        }
+        Ok(*resulting_hash.as_bytes())
+    }
 
 
-    fn read_write_segment <R: Read> (
-        read_buffer: &mut [u8], 
+    fn generate_segments <R: Read> (
+        read_buffer: &mut Vec<u8>, 
         reader: &mut R,
         metadata_hasher: &mut Hasher,
         offset: u64,
-        mut path_directory: PathBuf,
+        segment_dir: PathBuf,
+        shard_dir: PathBuf,
         merkle_tree: &mut MerkleTree,
         segment_index: usize
-    ) -> Result<Option<Segment>, Error> {
+    ) -> app_error::Result<Option<Segment>> {
 
         // Reading the file byte by byte
         let mut total_read: usize = 0;
@@ -86,38 +129,25 @@ pub mod file_chunker {
                 Ok(0) => break,
                 Ok(just_read) => total_read += just_read,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(e) => return Err(app_error::AppError::Io(e)),
             }
         }
         // Read nothing
         if total_read <= 0 { return Ok(None) }
 
-        // Hash the segment to return checksum/segment_name
-        let mut segment_hasher = Hasher::new();
-        let segment_bytes = &read_buffer[..total_read];
-        let resulting_hash = segment_hasher.update(segment_bytes).finalize();
-        let hash_segment_name =  resulting_hash.to_hex().to_string();
+        let resulting_hash = hash_and_write_file(&read_buffer[..total_read],&segment_dir)?;
+        let hash_segment_name = encode(&resulting_hash);
 
-        // Get the destination of the binary segment
-        path_directory.push(&hash_segment_name);
-        path_directory.set_extension("bin");
+        metadata_hasher.update(&read_buffer[total_read..]);
+        let segment_metadata = Segment::new(hash_segment_name, offset, total_read as u64, read_buffer[..total_read].to_vec());
+        segment_metadata.create_shards(&shard_dir)?;
+
+        merkle_tree.binary_array[merkle_tree.segment_start_at as usize + segment_index] = Some(resulting_hash);
         
-        // Create the segment
-        if !path_directory.is_file() {
-            let mut file: File = File::create(&path_directory)?;
-            match file.write_all(&read_buffer[..total_read]) {
-                Ok(()) => (), 
-                Err(e) => return Err(e),
-            }
-        }
-
-        metadata_hasher.update(segment_bytes);
-        let segment_metadata = Segment::new(hash_segment_name, offset, total_read as u32, path_directory);
-        merkle_tree.binary_array[merkle_tree.segment_start_at as usize + segment_index] = Some(*resulting_hash.as_bytes());
         Ok(Some(segment_metadata))
     }
 
-    pub fn chunk_file (path_file: &PathBuf, path_directory: &PathBuf) -> Result<Option<Metadata>, Error> {
+    pub fn chunk_file (path_file: &PathBuf, segment_dir: &PathBuf, shard_dir: &PathBuf) -> app_error::Result<Option<Metadata>> {
         let file: File = File::open(path_file)?;
 
         // Help to build merkle tree
@@ -133,7 +163,7 @@ pub mod file_chunker {
 
         // Generating segments
         for i in 0..CHUNK_SIZE {
-            let Some(segment) = read_write_segment(&mut buffer, &mut reader, &mut metadata_hasher, offset, path_directory.clone(), &mut merkle_tree, i as usize)? else {
+            let Some(segment) = generate_segments(&mut buffer, &mut reader, &mut metadata_hasher, offset, segment_dir.clone(), shard_dir.clone(), &mut merkle_tree, i as usize)? else {
                 break;
             };
             offset += segment.length as u64;
@@ -147,10 +177,10 @@ pub mod file_chunker {
         merkle_tree.generate_merkle_tree()?;
 
         let Some(file_extension) = path_file.extension().and_then(|os_str| os_str.to_str()).map(str::to_owned) else {
-            return Err(Error::other("Cant retrieve segment hash to generate proof"));
+            return Err(app_error::AppError::Io(Error::other("Cant retrieve segment hash to generate proof")));
         };
 
-        let m: Metadata = Metadata::new(hash_file_name.clone(),offset, merkle_tree, path_directory.clone(), file_extension, segments);
+        let m: Metadata = Metadata::new(hash_file_name.clone(),offset, merkle_tree, segment_dir.clone(), file_extension, segments);
 
         Ok(Some(m))
     }
@@ -169,7 +199,7 @@ pub mod file_chunker {
             if index == 0 {
                 file.seek(SeekFrom::Start(start_byte % segment_size))?;
             }
-            let mut reader = BufReader::new(file);
+            let mut reader: BufReader<File> = BufReader::new(file);
             if index == segments.len() - 1 {
                 reader.by_ref().take(length % segment_size);
             }
@@ -202,4 +232,15 @@ pub mod file_chunker {
         }
         Ok(())
     }
+}
+
+
+pub mod shards_generator {
+    use blake3::CHUNK_LEN;
+
+    use std::path::PathBuf;
+    use crate::static_helper::{CHUNK_SIZE, DATA_SHARDS, PARITY_SHARDS};
+
+    pub static TOTAL_SHARDS: u64 = DATA_SHARDS + PARITY_SHARDS;
+
 }

@@ -2,4 +2,6 @@
 /segments
 /file_storage
 /destination_storage
+/reed_solomon_shards
 metadata.db3
+/src/maybe_useful.rs

@@ -1,8 +1,9 @@
 use std::path::PathBuf;
-use std::io::Error;
-use crate::static_helper::{get_power_of_two};
+use std::io::{Error};
+use crate::static_helper::{get_power_of_two, DATA_SHARDS, PARITY_SHARDS, app_error, file_chunker};
 
 use blake3::{Hasher};
+use reed_solomon_simd::ReedSolomonEncoder;
 
 
 #[allow(dead_code)]
@@ -18,7 +19,7 @@ pub struct Metadata {
 #[allow(dead_code)]
 pub struct MerkleTree {
     pub binary_array: Vec<Option<[u8; 32]>>,
-    pub height: u32,
+    pub height: u64,
     pub segment_num: u64,
     pub segment_start_at: u64,
 }
@@ -27,19 +28,47 @@ pub struct MerkleTree {
 pub struct Segment {
     pub hash_file_name: String,
     pub offset: u64,
-    pub length: u32,
-    pub stored_path: PathBuf,
+    pub length: u64,
+    pub shards: Vec<u8>,
 }
 
 impl Segment {
-    pub fn new(hash_file_name: String, offset: u64, length: u32, stored_path: PathBuf) -> Self {
+    pub fn new(hash_file_name: String, offset: u64, length: u64, mut shards: Vec<u8>) -> Self {
+        let padding_byte_num = shards.len() as u64 % DATA_SHARDS;
+        for _ in 0..padding_byte_num {
+            shards.push(0);
+        }
         Self {
             hash_file_name,
             offset, 
             length,
-            stored_path
+            shards,
         }
     }
+
+    pub fn create_shards (&self, shard_dir: &PathBuf) -> app_error::Result<()> {
+        let shard_size = self.shards.len() / DATA_SHARDS as usize;
+        let mut encoder = ReedSolomonEncoder::new(DATA_SHARDS as usize, PARITY_SHARDS as usize, shard_size)?;
+        
+
+        for i in 0..(DATA_SHARDS as usize) {
+            let start_pos = i * shard_size;
+            let shard_data = &self.shards[start_pos..(start_pos+shard_size)];
+
+            file_chunker::hash_and_write_file(shard_data, shard_dir)?;
+
+            encoder.add_original_shard(shard_data)?;
+        }
+
+        let result = encoder.encode()?;
+        let parity: Vec<&[u8]> = result.recovery_iter().collect();
+
+        for parity_shard in parity {
+            file_chunker::hash_and_write_file(parity_shard, shard_dir)?;
+        }
+        Ok(())
+    }
+
 }
 
 impl Metadata {
@@ -85,12 +114,12 @@ impl Metadata {
 #[allow(dead_code)]
 impl MerkleTree {
     pub fn new(segment_num: u64) -> Self {
-        let leaf_num: u64 = get_power_of_two(segment_num);
+        let leaf_num = get_power_of_two(segment_num);
         let tree_size = leaf_num * 2 - 1;
 
         Self {
             binary_array: vec![None; tree_size as usize], 
-            height: ((tree_size + 1)).ilog2() - 1,
+            height: (((tree_size + 1)).ilog2() - 1) as u64,
             segment_num,
             segment_start_at: tree_size - leaf_num
         }
@@ -125,7 +154,7 @@ impl MerkleTree {
         for i in (0..self.height).rev() {
             self.generate_merkle_tree_level(curr_segment)?;
             if curr_segment > 0 {
-                curr_segment -= 2usize.pow(i);
+                curr_segment -= 2usize.pow(i as u32);
             }  
         }
         Ok(())
