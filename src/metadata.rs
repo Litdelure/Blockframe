@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::io::Error;
-use crate::static_helper::{self, get_power_of_two};
+use crate::static_helper::{get_power_of_two};
 
 use blake3::{Hasher};
 
@@ -12,6 +12,7 @@ pub struct Metadata {
     pub merkle_tree: MerkleTree,
     pub stored_path: PathBuf,
     pub file_extension: String,
+    pub segments: Vec<Segment>,
 }
 
 #[allow(dead_code)]
@@ -42,13 +43,14 @@ impl Segment {
 }
 
 impl Metadata {
-    pub fn new (file_name: String, size: u64, merkle_tree: MerkleTree, stored_path: PathBuf, file_extension: String) -> Self {
+    pub fn new (file_name: String, size: u64, merkle_tree: MerkleTree, stored_path: PathBuf, file_extension: String, segments: Vec<Segment>) -> Self {
         Self {
             file_name,
             size,
             merkle_tree,
             stored_path,
             file_extension,
+            segments,
         }
     }
 
@@ -56,9 +58,9 @@ impl Metadata {
         &self.merkle_tree.binary_array
     }
 
-    pub fn get_merkle_root(&self) -> static_helper::Result<[u8; 32]> {
+    pub fn get_merkle_root(&self) -> Result<[u8; 32], Error> {
         let Some(Some(root)) = self.merkle_tree.binary_array.get(0) else {
-            return Err(static_helper::AppError::Io(Error::other("Merkle tree does not contain root")));
+            return Err(Error::other("Merkle tree does not contain root"));
         };
         Ok(root.clone())
     }

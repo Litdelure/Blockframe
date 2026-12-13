@@ -1,4 +1,5 @@
 /target
 /segments
-/image
-/assembled_segment
+/file_storage
+/destination_storage
+metadata.db3
