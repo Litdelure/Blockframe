@@ -11,7 +11,7 @@ fn main() -> app_error::Result<()> {
     println!("Hello, world!");
 
     // let path_file: PathBuf = PathBuf::from(r"image\dummy-500MB.jpg");
-    let path_file = PathBuf::from(r"file_storage\dummy-190MB.bin");
+    let mut path_file = PathBuf::from(r"file_storage\dummy-190MB.bin");
     let segment_dir  = PathBuf::from(r"segments");
     let shard_dir = PathBuf::from(r"reed_solomon_shards");
 
@@ -21,13 +21,12 @@ fn main() -> app_error::Result<()> {
 
 
     let mut manager = storage::Storage::new(path_db, segment_dir, shard_dir);
-    let _ = manager.add_file(path_file.clone())?;
+    let _ = manager.add_file(&mut path_file)?;
 
-    let segment_dir  = PathBuf::from(r"segments");
     let dir_des = PathBuf::from(r"destination_storage");
-    let size = manager.get_file_size(&segment_dir)?;
+    let size = manager.get_file_size(&path_file)?;
     println!("size?: {}", size);
-    manager.assembled_chunks(&dir_des,&segment_dir, 0, CHUNK_SIZE as u64)?;
+    manager.assembled_chunks(&dir_des,&path_file, 0, CHUNK_SIZE as u64)?;
 
     println!("size?: {}", size);
     Ok(())

@@ -1,8 +1,9 @@
-use std::path::PathBuf;
+use std::path::{PathBuf};
 use std::io::{Error};
 use crate::static_helper::{get_power_of_two, DATA_SHARDS, PARITY_SHARDS, app_error, file_chunker};
 
 use blake3::{Hasher};
+use hex::encode;
 use reed_solomon_simd::ReedSolomonEncoder;
 
 
@@ -11,7 +12,7 @@ pub struct Metadata {
     pub file_name: String,
     pub size: u64,
     pub merkle_tree: MerkleTree,
-    pub stored_path: PathBuf,
+    pub stored_path: String,
     pub file_extension: String,
     pub segments: Vec<Segment>,
 }
@@ -29,33 +30,49 @@ pub struct Segment {
     pub hash_file_name: String,
     pub offset: u64,
     pub length: u64,
-    pub shards: Vec<u8>,
+    pub shards: Vec<Shard>,
+    pub segment_path: String,
+}
+
+pub struct Shard {
+    pub shard_file_name: String,
+    pub shard_path: String,
 }
 
 impl Segment {
-    pub fn new(hash_file_name: String, offset: u64, length: u64, mut shards: Vec<u8>) -> Self {
-        let padding_byte_num = shards.len() as u64 % DATA_SHARDS;
-        for _ in 0..padding_byte_num {
-            shards.push(0);
+    pub fn new(hash_file_name: String, offset: u64, length: u64, mut shards: Vec<u8>, segment_path: String, shard_dir: &mut PathBuf, segment_content: Vec<u8>) -> app_error::Result<Self> {
+        let alignment = (DATA_SHARDS as usize) * 2;
+        let remainder = shards.len() % alignment;
+        if remainder != 0 {
+            shards.resize(shards.len() + (alignment - remainder), 0);
         }
-        Self {
+        let mut instance: Segment = Self {
             hash_file_name,
             offset, 
             length,
-            shards,
-        }
+            shards: Vec::new(),
+            segment_path,
+        };
+        instance.create_shards(shard_dir, &segment_content)?;
+        Ok(instance)
     }
 
-    pub fn create_shards (&self, shard_dir: &PathBuf) -> app_error::Result<()> {
-        let shard_size = self.shards.len() / DATA_SHARDS as usize;
+    pub fn create_shards (&mut self, shard_dir: &mut PathBuf, segment_content: &Vec<u8>) -> app_error::Result<()> {
+        if segment_content.len() <= 0 {
+            return Err(app_error::AppError::Io(Error::other("Segment doesnt have any content?")))
+        }
+        let shard_size = segment_content.len() / DATA_SHARDS as usize;
         let mut encoder = ReedSolomonEncoder::new(DATA_SHARDS as usize, PARITY_SHARDS as usize, shard_size)?;
-        
 
         for i in 0..(DATA_SHARDS as usize) {
             let start_pos = i * shard_size;
-            let shard_data = &self.shards[start_pos..(start_pos+shard_size)];
+            let shard_data = &segment_content[start_pos..(start_pos+shard_size)];
 
-            file_chunker::hash_and_write_file(shard_data, shard_dir)?;
+            let shard_hash = file_chunker::hash_and_write_file(shard_data, shard_dir)?;
+            let shard_file_name = encode(shard_hash);
+            let shard_path = file_chunker::convert_file_path_str(shard_dir, Some(&shard_file_name))?;
+            let new_shard = Shard::new(encode(shard_hash), shard_path);
+            self.shards.push(new_shard);
 
             encoder.add_original_shard(shard_data)?;
         }
@@ -64,15 +81,28 @@ impl Segment {
         let parity: Vec<&[u8]> = result.recovery_iter().collect();
 
         for parity_shard in parity {
-            file_chunker::hash_and_write_file(parity_shard, shard_dir)?;
+            let shard_hash = file_chunker::hash_and_write_file(parity_shard, shard_dir)?;
+            let shard_file_name = encode(shard_hash);
+            let shard_path = file_chunker::convert_file_path_str(shard_dir, Some(&shard_file_name))?;
+            let new_shard = Shard::new(shard_file_name, shard_path);
+            self.shards.push(new_shard);
         }
         Ok(())
     }
 
 }
 
+impl Shard {
+    pub fn new (shard_file_name: String, shard_path: String) -> Self {
+        Self {
+            shard_file_name,
+            shard_path,
+        }
+    }
+} 
+
 impl Metadata {
-    pub fn new (file_name: String, size: u64, merkle_tree: MerkleTree, stored_path: PathBuf, file_extension: String, segments: Vec<Segment>) -> Self {
+    pub fn new (file_name: String, size: u64, merkle_tree: MerkleTree, stored_path: String, file_extension: String, segments: Vec<Segment>) -> Self {
         Self {
             file_name,
             size,

@@ -90,7 +90,23 @@ pub mod file_chunker {
     use crate::static_helper::app_error;
 use crate::{metadata::{Metadata, MerkleTree, Segment}, static_helper::CHUNK_SIZE};
 
-    pub fn hash_and_write_file (bytes: &[u8], des_dir: &PathBuf) -> Result<[u8; 32], Error> {
+    pub fn convert_file_path_str (path: &mut PathBuf, file_name: Option<&String>) -> Result<String, Error> {
+        if !file_name.is_none() {
+            path.push(file_name.unwrap());
+            path.set_extension("bin");
+        }
+        let new_path = path
+            .to_str()
+            .ok_or_else(|| Error::other("Invalid UTF-8 path"))?
+            .to_owned();
+
+        if !file_name.is_none() {
+            path.pop();
+        }
+        Ok(new_path)
+    }
+
+    pub fn hash_and_write_file (bytes: &[u8], des_file_path: &mut PathBuf) -> Result<[u8; 32], Error> {
 
         // Hash the segment to return checksum/segment_name
         let mut segment_hasher = Hasher::new();
@@ -98,7 +114,6 @@ use crate::{metadata::{Metadata, MerkleTree, Segment}, static_helper::CHUNK_SIZE
         let hash_segment_name =  resulting_hash.to_hex().to_string();
 
         // Get the destination of the binary segment
-        let mut des_file_path = des_dir.clone();
         des_file_path.push(&hash_segment_name);
         des_file_path.set_extension("bin");
 
@@ -107,6 +122,7 @@ use crate::{metadata::{Metadata, MerkleTree, Segment}, static_helper::CHUNK_SIZE
             let mut file: File = File::create(&des_file_path)?;
             file.write_all(bytes)?;            
         }
+        des_file_path.pop();
         Ok(*resulting_hash.as_bytes())
     }
 
@@ -116,8 +132,8 @@ use crate::{metadata::{Metadata, MerkleTree, Segment}, static_helper::CHUNK_SIZE
         reader: &mut R,
         metadata_hasher: &mut Hasher,
         offset: u64,
-        segment_dir: PathBuf,
-        shard_dir: PathBuf,
+        segment_dir: &mut PathBuf,
+        shard_dir: &mut PathBuf,
         merkle_tree: &mut MerkleTree,
         segment_index: usize
     ) -> app_error::Result<Option<Segment>> {
@@ -135,20 +151,21 @@ use crate::{metadata::{Metadata, MerkleTree, Segment}, static_helper::CHUNK_SIZE
         // Read nothing
         if total_read <= 0 { return Ok(None) }
 
-        let resulting_hash = hash_and_write_file(&read_buffer[..total_read],&segment_dir)?;
-        let hash_segment_name = encode(&resulting_hash);
+        let file_hash = hash_and_write_file(&read_buffer[..total_read],segment_dir)?;
+        let hash_segment_name = encode(&file_hash);
+
+        let segment_path = convert_file_path_str(segment_dir, Some(&hash_segment_name))?;
 
         metadata_hasher.update(&read_buffer[total_read..]);
-        let segment_metadata = Segment::new(hash_segment_name, offset, total_read as u64, read_buffer[..total_read].to_vec());
-        segment_metadata.create_shards(&shard_dir)?;
+        let segment_metadata = Segment::new(hash_segment_name, offset, total_read as u64, read_buffer[..total_read].to_vec(), segment_path, shard_dir, read_buffer[..total_read].to_vec())?;
 
-        merkle_tree.binary_array[merkle_tree.segment_start_at as usize + segment_index] = Some(resulting_hash);
+        merkle_tree.binary_array[merkle_tree.segment_start_at as usize + segment_index] = Some(file_hash);
         
         Ok(Some(segment_metadata))
     }
 
-    pub fn chunk_file (path_file: &PathBuf, segment_dir: &PathBuf, shard_dir: &PathBuf) -> app_error::Result<Option<Metadata>> {
-        let file: File = File::open(path_file)?;
+    pub fn chunk_file (path_file: &mut PathBuf, segment_dir: &mut PathBuf, shard_dir: &mut PathBuf) -> app_error::Result<Option<Metadata>> {
+        let file: File = File::open(&mut *path_file)?;
 
         // Help to build merkle tree
         let segment_num = file.metadata()?.len().div_ceil(CHUNK_SIZE);
@@ -163,7 +180,7 @@ use crate::{metadata::{Metadata, MerkleTree, Segment}, static_helper::CHUNK_SIZE
 
         // Generating segments
         for i in 0..CHUNK_SIZE {
-            let Some(segment) = generate_segments(&mut buffer, &mut reader, &mut metadata_hasher, offset, segment_dir.clone(), shard_dir.clone(), &mut merkle_tree, i as usize)? else {
+            let Some(segment) = generate_segments(&mut buffer, &mut reader, &mut metadata_hasher, offset, &mut *segment_dir, shard_dir, &mut merkle_tree, i as usize)? else {
                 break;
             };
             offset += segment.length as u64;
@@ -180,21 +197,24 @@ use crate::{metadata::{Metadata, MerkleTree, Segment}, static_helper::CHUNK_SIZE
             return Err(app_error::AppError::Io(Error::other("Cant retrieve segment hash to generate proof")));
         };
 
-        let m: Metadata = Metadata::new(hash_file_name.clone(),offset, merkle_tree, segment_dir.clone(), file_extension, segments);
+        let path_file_string = convert_file_path_str(&mut *path_file, None)?;
+
+        let m: Metadata = Metadata::new(hash_file_name,offset, merkle_tree, path_file_string, file_extension, segments);
 
         Ok(Some(m))
     }
 
-    pub fn read_segments (segment_size: u64, segments: Vec<[u8; 32]>, segment_dir_path: &PathBuf, start_byte: u64, length: u64) -> Result<Vec<u8>, Error> {
+    pub fn read_segments (segment_size: u64, segments: Vec<[u8; 32]>, segment_dir_path: &mut PathBuf, start_byte: u64, length: u64) -> Result<Vec<u8>, Error> {
         let mut buffer = vec![0u8; (length - start_byte) as usize];
-        let mut curr_segment_file = segment_dir_path.clone();
         let mut offset = 0;
         
         for (index, hash) in segments.iter().enumerate() {
-            curr_segment_file.push(encode(hash));
-            curr_segment_file.set_extension("bin");
+            segment_dir_path.push(encode(hash));
+            segment_dir_path.set_extension("bin");
+            let open_result = File::open(&segment_dir_path);
+            segment_dir_path.pop();
 
-            let mut file = File::open(&curr_segment_file)?;
+            let mut file = open_result?;
             
             if index == 0 {
                 file.seek(SeekFrom::Start(start_byte % segment_size))?;
@@ -211,7 +231,6 @@ use crate::{metadata::{Metadata, MerkleTree, Segment}, static_helper::CHUNK_SIZE
                     Err(e) => return Err(e)
                 }
             }
-            curr_segment_file.pop();
         }        
         Ok(buffer)
 
@@ -232,15 +251,4 @@ use crate::{metadata::{Metadata, MerkleTree, Segment}, static_helper::CHUNK_SIZE
         }
         Ok(())
     }
-}
-
-
-pub mod shards_generator {
-    use blake3::CHUNK_LEN;
-
-    use std::path::PathBuf;
-    use crate::static_helper::{CHUNK_SIZE, DATA_SHARDS, PARITY_SHARDS};
-
-    pub static TOTAL_SHARDS: u64 = DATA_SHARDS + PARITY_SHARDS;
-
 }

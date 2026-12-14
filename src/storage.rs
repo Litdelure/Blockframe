@@ -1,10 +1,9 @@
 // use std::collections::HashMap;
 use std::path::{PathBuf};
 use std::io::{Error};
-use rusqlite::{self, Connection, named_params};
-use hex::decode;
+use rusqlite::{self, Connection};
 
-use crate::{metadata::{Metadata, MerkleTree, Segment}, static_helper::{CHUNK_SIZE, file_chunker, app_error}};
+use crate::{metadata::{Metadata, MerkleTree, Segment, Shard}, static_helper::{CHUNK_SIZE, file_chunker, app_error}};
 
 
 
@@ -30,7 +29,8 @@ impl Storage {
             "CREATE TABLE IF NOT EXISTS segments (
                 segment_name TEXT PRIMARY KEY,
                 offset INTEGER NOT NULL,
-                length INTEGER NOT NULL
+                length INTEGER NOT NULL,
+                segment_path TEXT NOT NULL UNIQUE
             ) STRICT;", 
             ()
         )?;
@@ -39,11 +39,64 @@ impl Storage {
             "INSERT INTO segments (
                     segment_name,
                     offset,
-                    length
-            ) VALUES (?1, ?2, ?3)
+                    length,
+                    segment_path
+            ) VALUES (?1, ?2, ?3, ?4)
             ON CONFLICT (segment_name) DO NOTHING;",
-            (&s.hash_file_name, s.offset as i64, s.length as i64)
+            (&s.hash_file_name, s.offset as i64, s.length as i64, s.segment_path.to_string())
         )?;
+        Ok(())
+    }
+
+    fn add_shards_database (&self, sh: &Shard) -> rusqlite::Result<()> {
+        self.database.execute(
+            "CREATE TABLE IF NOT EXISTS shards (
+                shard_name TEXT PRIMARY KEY,
+                shard_path TEXT NOT NULL UNIQUE
+            ) STRICT;", 
+            ()
+        )?;
+
+        self.database.execute(
+            "INSERT INTO shards (
+                    shard_name,
+                    shard_path
+            ) VALUES (?1, ?2)
+            ON CONFLICT (shard_name) DO NOTHING;",
+            (&sh.shard_file_name, &sh.shard_path.to_string())
+        )?;
+        Ok(())
+    }
+
+    fn add_shard_segment_database (& mut self, s: &Segment) -> app_error::Result<()> {
+        self.database.execute(
+            "CREATE TABLE IF NOT EXISTS segment_shard (
+                segment_name TEXT NOT NULL,
+                shard_name TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                PRIMARY KEY (segment_name, position),
+                FOREIGN KEY (segment_name) REFERENCES segments(segment_name) ON DELETE CASCADE
+                FOREIGN KEY (shard_name) REFERENCES shards(shard_name) ON DELETE CASCADE
+            ) STRICT;", 
+            ()
+        )?;
+
+        let tx = self.database.transaction()?;
+        {
+            let mut stmt = tx.prepare("
+                INSERT INTO segment_shard (
+                    segment_name,
+                    shard_name,
+                    position
+                ) VALUES (?1, ?2, ?3)
+                ON CONFLICT (segment_name, position) DO NOTHING
+            ")?;
+            for (index, shard ) in s.shards.iter().enumerate() {
+                stmt.execute((&s.hash_file_name, &shard.shard_file_name, index as i64))?;
+            }
+        }
+        tx.commit()?;
+
         Ok(())
     }
 
@@ -127,20 +180,26 @@ impl Storage {
                 hash_file_name
             ) VALUES (?1, ?2)
             ON CONFLICT (stored_path, hash_file_name) DO NOTHING;", 
-            (m.stored_path.to_str(), &m.file_name))?;
+            (m.stored_path.to_string(), &m.file_name))?;
         Ok(())
     }
 
-    pub fn add_file(&mut self, path_file: PathBuf) -> app_error::Result<()> {
-        let Some(m) = file_chunker::chunk_file(&path_file, &self.segment_dir, &self.shard_dir)? else {
+    pub fn add_file(&mut self, path_file: &mut PathBuf) -> app_error::Result<()> {
+        let Some(m) = file_chunker::chunk_file(path_file, &mut self.segment_dir, &mut self.shard_dir)? else {
             return Ok(());
         };
         self.add_metadata_database(&m)?;
         for segment in m.segments.iter() {
             self.add_segment_database(&segment)?;
+            for shard in segment.shards.iter() {
+                self.add_shards_database(shard)?;
+            }
+            self.add_shard_segment_database(&segment)?;
         }
         self.add_file_segment_database(&m)?;
         self.add_file_path_database(&m)?;
+
+        
 
         Ok(())
     }    
@@ -205,21 +264,19 @@ impl Storage {
     }
 
 
-    fn read_segments (&self, source_file_path: &PathBuf, start_byte: u64, length: u64) -> app_error::Result<Vec<u8>> {
+    fn read_segments (&mut self, source_file_path: &PathBuf, start_byte: u64, length: u64) -> app_error::Result<Vec<u8>> {
         if start_byte >= length {
             return Err(app_error::AppError::Io(Error::other("Invalid read length")));
         }
 
         let segment_size = self.get_segment_size(source_file_path)? as u64;
-
         let valid_segments: Vec<[u8; 32]> = self.get_segment_hashes(source_file_path, (start_byte/segment_size) as usize, (length/segment_size) as usize)?;
-
-        let buffer = file_chunker::read_segments(segment_size, valid_segments, &self.segment_dir, start_byte, length)?;
+        let buffer = file_chunker::read_segments(segment_size, valid_segments, &mut self.segment_dir, start_byte, length)?;
 
         Ok(buffer)
     }
 
-    pub fn assembled_chunks (&self, destination_dir_path: &PathBuf, source_file_path: &PathBuf, start_byte: u64, length: u64) -> app_error::Result<()> {
+    pub fn assembled_chunks (&mut self, destination_dir_path: &PathBuf, source_file_path: &PathBuf, start_byte: u64, length: u64) -> app_error::Result<()> {
         let resulting_bytes = self.read_segments(source_file_path, start_byte, length)?;
         let extension = self.get_file_extension(&source_file_path)?;
         file_chunker::assemble_segments(&resulting_bytes, destination_dir_path, extension)?;
