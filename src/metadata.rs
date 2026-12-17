@@ -1,8 +1,8 @@
 use std::path::{PathBuf};
 use std::io::{Error};
-use crate::static_helper::{get_power_of_two, DATA_SHARDS, PARITY_SHARDS, app_error, file_chunker};
+use crate::static_helper::{DATA_SHARDS, PARITY_SHARDS, app_error};
+use crate::file_chunker;
 
-use blake3::{Hasher};
 use hex::encode;
 use reed_solomon_simd::ReedSolomonEncoder;
 
@@ -11,18 +11,12 @@ use reed_solomon_simd::ReedSolomonEncoder;
 pub struct Metadata {
     pub file_name: String,
     pub size: u64,
-    pub merkle_tree: MerkleTree,
-    pub stored_path: String,
+    pub merkle_tree: Vec<u8>,
+    pub merkle_root: [u8; 32],
+    pub segment_size: u64,
     pub file_extension: String,
+    pub stored_path: String,
     pub segments: Vec<Segment>,
-}
-
-#[allow(dead_code)]
-pub struct MerkleTree {
-    pub binary_array: Vec<Option<[u8; 32]>>,
-    pub height: u64,
-    pub segment_num: u64,
-    pub segment_start_at: u64,
 }
 
 #[allow(dead_code)]
@@ -31,16 +25,18 @@ pub struct Segment {
     pub offset: u64,
     pub length: u64,
     pub shards: Vec<Shard>,
-    pub segment_path: String,
+    pub data_shard_num: u64,
+    pub parity_shard_num: u64,
 }
 
 pub struct Shard {
     pub shard_file_name: String,
     pub shard_path: String,
+    pub position: u64
 }
 
 impl Segment {
-    pub fn new(hash_file_name: String, offset: u64, length: u64, mut shards: Vec<u8>, segment_path: String, shard_dir: &mut PathBuf, segment_content: Vec<u8>) -> app_error::Result<Self> {
+    pub fn new(hash_file_name: String, offset: u64, length: u64, mut shards: Vec<u8>, shard_dir: &mut PathBuf, segment_content: Vec<u8>) -> app_error::Result<Self> {
         let alignment = (DATA_SHARDS as usize) * 2;
         let remainder = shards.len() % alignment;
         if remainder != 0 {
@@ -51,7 +47,8 @@ impl Segment {
             offset, 
             length,
             shards: Vec::new(),
-            segment_path,
+            data_shard_num: DATA_SHARDS,
+            parity_shard_num: PARITY_SHARDS,
         };
         instance.create_shards(shard_dir, &segment_content)?;
         Ok(instance)
@@ -71,7 +68,7 @@ impl Segment {
             let shard_hash = file_chunker::hash_and_write_file(shard_data, shard_dir)?;
             let shard_file_name = encode(shard_hash);
             let shard_path = file_chunker::convert_file_path_str(shard_dir, Some(&shard_file_name))?;
-            let new_shard = Shard::new(encode(shard_hash), shard_path);
+            let new_shard = Shard::new(encode(shard_hash), shard_path, i as u64);
             self.shards.push(new_shard);
 
             encoder.add_original_shard(shard_data)?;
@@ -80,11 +77,11 @@ impl Segment {
         let result = encoder.encode()?;
         let parity: Vec<&[u8]> = result.recovery_iter().collect();
 
-        for parity_shard in parity {
+        for (index,parity_shard) in parity.iter().enumerate() {
             let shard_hash = file_chunker::hash_and_write_file(parity_shard, shard_dir)?;
             let shard_file_name = encode(shard_hash);
             let shard_path = file_chunker::convert_file_path_str(shard_dir, Some(&shard_file_name))?;
-            let new_shard = Shard::new(shard_file_name, shard_path);
+            let new_shard = Shard::new(shard_file_name, shard_path, DATA_SHARDS + index as u64);
             self.shards.push(new_shard);
         }
         Ok(())
@@ -93,70 +90,58 @@ impl Segment {
 }
 
 impl Shard {
-    pub fn new (shard_file_name: String, shard_path: String) -> Self {
+    pub fn new (shard_file_name: String, shard_path: String, position: u64) -> Self {
         Self {
             shard_file_name,
             shard_path,
+            position,
         }
     }
 } 
 
+#[allow(dead_code)]
 impl Metadata {
-    pub fn new (file_name: String, size: u64, merkle_tree: MerkleTree, stored_path: String, file_extension: String, segments: Vec<Segment>) -> Self {
-        Self {
+    pub fn new (file_name: String, size: u64, merkle_tree: Vec<u8>, segment_size: u64, stored_path: String, file_extension: String, segments: Vec<Segment>) -> Result<Self, Error> {
+        let root_result: Option<[u8; 32]> = merkle_tree.get(0..32).and_then(|byte| byte.try_into().ok());
+        let Some(root) = root_result else { 
+            return  Err(Error::other("Cant find root?"));
+        };
+
+        let metadata = Self {
             file_name,
             size,
             merkle_tree,
-            stored_path,
+            merkle_root: root,
+            segment_size,
             file_extension,
+            stored_path,
             segments,
-        }
-    }
-
-    pub fn merkle_tree_array(&self) -> &Vec<Option<[u8; 32]>> {
-        &self.merkle_tree.binary_array
+        };
+        Ok(metadata)
     }
 
     pub fn get_merkle_root(&self) -> Result<[u8; 32], Error> {
-        let Some(Some(root)) = self.merkle_tree.binary_array.get(0) else {
+        let Some(hash) = self.merkle_tree.get(0..32) else {
             return Err(Error::other("Merkle tree does not contain root"));
         };
-        Ok(root.clone())
-    }
 
-    pub fn generate_binary_arr_hashes (&self) -> Result<Vec<u8>, Error> {
-        let mut bi_arr_hashes:Vec<u8> = vec!(0u8; (self.merkle_tree_array().len() * 32) as usize);
-
-        for (index, hash) in self.merkle_tree_array().iter().enumerate() {
-            if hash.is_none() {
-                continue;
-            }
-            for i in 0..32 {
-                bi_arr_hashes[index * 32 + i]  = hash.unwrap()[i];
-            }
+        let mut root = [0u8; 32];
+        for i in 0..32 {
+            root[i] = hash[i]
         }
-
-        Ok(bi_arr_hashes)
+        Ok(root)
     }
 
 }
 
 #[allow(dead_code)]
-impl MerkleTree {
-    pub fn new(segment_num: u64) -> Self {
-        let leaf_num = get_power_of_two(segment_num);
-        let tree_size = leaf_num * 2 - 1;
+pub mod merkle_tree {
+    use crate::{static_helper::get_power_of_two};
+    use std::io::{Error};
 
-        Self {
-            binary_array: vec![None; tree_size as usize], 
-            height: (((tree_size + 1)).ilog2() - 1) as u64,
-            segment_num,
-            segment_start_at: tree_size - leaf_num
-        }
-    }
-    
-    fn generate_merkle_tree_level (&mut self, curr_pos: usize) -> Result<(), Error> {
-        let merkle_array = &self.binary_array;
+    use blake3::Hasher;
+
+    fn generate_merkle_tree_level (merkle_array: &mut Vec<Option<[u8; 32]>>, curr_pos: usize) -> Result<(), Error> {
         let Some(Some(curr_hash))=  merkle_array.get(curr_pos) else {
             return Ok(())
         };
@@ -172,22 +157,30 @@ impl MerkleTree {
 
         let parent_pos = (curr_pos - 1) / 2;
 
-        if let Some(parent_node) = self.binary_array.get_mut(parent_pos) {
+        if let Some(parent_node) = merkle_array.get_mut(parent_pos) {
             *parent_node = Some(*hasher.finalize().as_bytes());
         };
 
-        self.generate_merkle_tree_level(curr_pos + 2)
+        generate_merkle_tree_level(merkle_array, curr_pos + 2)
     }
 
-    pub fn generate_merkle_tree (&mut self) -> Result<(), Error> {
-        let mut curr_segment = (self.binary_array.len()-1)/2 as usize;
-        for i in (0..self.height).rev() {
-            self.generate_merkle_tree_level(curr_segment)?;
+    pub fn generate_merkle_tree (merkle_array: &mut Vec<Option<[u8; 32]>>) -> Result<(), Error> {
+        let mut curr_segment = (merkle_array.len()-1)/2 as usize;
+        let tree_height = (((merkle_array.len() + 1)).ilog2() - 1) as usize;
+
+        for i in (0..tree_height).rev() {
+            generate_merkle_tree_level(merkle_array, curr_segment)?;
             if curr_segment > 0 {
                 curr_segment -= 2usize.pow(i as u32);
             }  
         }
         Ok(())
+    }
+
+    pub fn generate_empty_tree_array(segment_num: u64) -> Vec<Option<[u8; 32]>> {
+        let leaf_num = get_power_of_two(segment_num);
+        let tree_size = leaf_num * 2 - 1;
+        vec![None; tree_size as usize]
     }
 
     pub fn merkle_node (merkle_tree: &Vec<u8>, index: usize) -> Result<&[u8;32], Error> {        
@@ -202,7 +195,7 @@ impl MerkleTree {
 
         let proof_size = (((merkle_tree.len()/32) + 1).ilog2() - 1) as usize;
         let proof: Vec<[u8; 32]> = Vec::with_capacity(proof_size);
-        Self::getnerate_merkle_proof_helper(&merkle_tree, pos + start_segment, proof)
+        getnerate_merkle_proof_helper(&merkle_tree, pos + start_segment, proof)
     }
 
     fn getnerate_merkle_proof_helper (merkle_tree: &Vec<u8>, pos: usize, mut proof: Vec<[u8; 32]>) -> Result<Vec<[u8; 32]>, Error> {
@@ -210,16 +203,16 @@ impl MerkleTree {
             return Ok(proof);
         }
 
-        let curr_hash = Self::merkle_node(merkle_tree, pos)?;
+        let curr_hash = merkle_node(merkle_tree, pos)?;
         if  curr_hash == &[0u8; 32] { return Err(Error::other("Cant retrieve segment hash to generate proof")); }
 
         let next_pos = if pos % 2 == 1 {pos + 1} else {pos - 1};
-        let mut next_hash = Self::merkle_node(merkle_tree, next_pos)?;
+        let mut next_hash = merkle_node(merkle_tree, next_pos)?;
 
         if  next_hash == &[0u8; 32] { next_hash = curr_hash; } 
         proof.push(next_hash.clone());
 
-        Self::getnerate_merkle_proof_helper(merkle_tree, (pos - 1)/2, proof)
+        getnerate_merkle_proof_helper(merkle_tree, (pos - 1)/2, proof)
     }
 
     pub fn print_merkle_tree (merkle_tree: &Vec<u8>) -> Result<(), Error> {
@@ -235,4 +228,19 @@ impl MerkleTree {
         println!();
         Ok(())
     }
+
+    pub fn generate_binary_arr_hashes (merkle_tree_array: &Vec<Option<[u8;32]>>) -> Result<Vec<u8>, Error> {
+        let mut bi_arr_hashes:Vec<u8> = vec!(0u8; (merkle_tree_array.len() * 32) as usize);
+
+        for (index, hash) in merkle_tree_array.iter().enumerate() {
+            if hash.is_none() {
+                continue;
+            }
+            for i in 0..32 {
+                bi_arr_hashes[index * 32 + i]  = hash.unwrap()[i];
+            }
+        }
+        Ok(bi_arr_hashes)
+    }
+
 }
